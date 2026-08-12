@@ -1,0 +1,76 @@
+name: terraform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# No AWS credentials are configured anywhere in this workflow. Everything here runs
+# offline against the code itself, so a fork or a pull request cannot touch an account.
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Format, validate, and scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive -diff
+
+      # init without a backend pulls the AWS provider so validate can check argument
+      # names against the real schema. It never contacts an AWS account.
+      - name: Initialize
+        working-directory: terraform
+        run: terraform init -backend=false
+
+      - name: Validate
+        working-directory: terraform
+        run: terraform validate
+
+      - name: Validate each module on its own
+        run: |
+          for dir in terraform/modules/*/; do
+            echo "== $dir"
+            terraform -chdir="$dir" init -backend=false
+            terraform -chdir="$dir" validate
+          done
+
+      - name: Cross-reference check
+        run: |
+          python3 -m pip install --quiet python-hcl2
+          python3 scripts/validate_references.py
+
+  security-scan:
+    name: Security scanning
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Checkov reads the Terraform statically and flags insecure patterns.
+      # It runs in soft-fail mode: findings appear in the log without blocking, because
+      # several of its defaults conflict with choices this repo makes deliberately.
+      - name: Checkov
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: terraform
+          framework: terraform
+          soft_fail: true
+          output_format: cli
+
+      - name: Trivy configuration scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: config
+          scan-ref: terraform
+          severity: HIGH,CRITICAL
+          exit-code: "0"
